@@ -1,13 +1,19 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 KP3M
-"""Build the modified AnyTone AT-D878UV firmware set (analog APRS RX pop-up).
+#!/usr/bin/env python3
+"""Build the step2n1 modified firmware set ("Listen Stations" INTERACTIVE).
 
-Two vector hooks (SysTick + TIM6), Radio Info line redirected, lengths
-fixed. PLUS: patch the firmware's shared screen-0x68 popup body (two centered std-font
-draws at 0x08041f10) to `bl our_draw68` + NOP padding, so our appended draw function
-renders the popup (small-font, multi-line, no diamond for our RX popup; original look
-preserved for the TX popup / screen 0x38 via a group-pointer check inside our_draw68).
+Base patches (as prior steps): two vector hooks (SysTick + TIM6), Radio Info line
+redirected to our RAM buffer, declared lengths fixed, and the shared screen-0x68 popup
+body at 0x08041f10 patched to `bl our_draw68` (+NOP) so our draw function renders the
+popup / list / detail (TX popup / screen 0x38 look preserved via a group-pointer check).
+
+KEY HOOK (this step): repoint the 6 firmware "bl 0x8010f0a" key-handler call sites
+(KEYH_SITES below) to our keyhook_tramp trampoline, which passes the live key code
+(0x200001b0) to kh_handle(); while the list is open kh_handle drives navigation and the
+trampoline CONSUMES the key (zeros 0x200001b0) so the firmware ignores it, then tail-calls
+the real handler. Each site is verified to currently encode exactly "bl 0x8010f0a" before
+it is rewritten (abort otherwise). When the list is closed it is pure pass-through.
 
 Usage: build_image.py <stock_dir> <hook.elf> <hook.bin> <out_dir>
 """
@@ -64,6 +70,7 @@ def main():
     stock, elf, hookp, out = sys.argv[1:5]
     os.makedirs(out, exist_ok=True)
     st = sym(elf, "st_hook"); t6 = sym(elf, "t6_hook"); dr = sym(elf, "our_draw68")
+    kh = sym(elf, "keyhook_tramp")
     cdd = bytearray(open(os.path.join(stock, NAME+".CDD"), "rb").read())
     cdi = bytearray(open(os.path.join(stock, NAME+".CDI"), "rb").read())
     spi = bytearray(open(os.path.join(stock, NAME+".spi"), "rb").read())
@@ -93,6 +100,20 @@ def main():
     assert len(patch) == BODY_LEN
     cdd[BODY_OFF:BODY_OFF+BODY_LEN] = patch
 
+    # KEY NAV HOOK: repoint the 6 "bl 0x8010f0a" key-handler call sites to keyhook_tramp.
+    # Each site must currently encode exactly "bl 0x8010f0a" (verified by re-encoding) before
+    # we rewrite it; otherwise abort (wrong image / addresses drifted).
+    KEYH_ORIG = 0x08010f0a
+    KEYH_SITES = [0x80124e2, 0x80126ac, 0x801cd16, 0x802b59a, 0x802b63c, 0x8062598]
+    for site in KEYH_SITES:
+        off = site - BASE
+        want = thumb_bl(site, KEYH_ORIG)
+        cur = bytes(cdd[off:off+4])
+        assert cur == want, "key-hook site 0x%08x: expected 'bl 0x8010f0a' %s, found %s" % (
+            site, want.hex(), cur.hex())
+        cdd[off:off+4] = thumb_bl(site, kh)
+    print("  key-hook: %d call sites -> keyhook_tramp @ 0x%08x" % (len(KEYH_SITES), kh))
+
     if BASE + new_len > 0x08100000:
         raise SystemExit("ERROR: image overflows 1 MB flash (0x%08x)" % (BASE+new_len))
     if not (new_len == struct.unpack_from('<I',spi,6)[0] == struct.unpack_from('<I',cdi,260)[0]):
@@ -102,7 +123,7 @@ def main():
     open(os.path.join(out, NAME+".CDI"), "wb").write(cdi)
     open(os.path.join(out, NAME+".spi"), "wb").write(spi)
 
-    print("Modified firmware image built in", out)
+    print("step2n1 image built in", out)
     print("  st_hook   @", hex(st), "-> vector[15]")
     print("  t6_hook   @", hex(t6), "-> vector[70]")
     print("  our_draw68@", hex(dr), "-> bl at 0x%08x" % BODY_VA)

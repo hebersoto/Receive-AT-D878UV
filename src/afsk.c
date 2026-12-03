@@ -1,18 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Copyright (C) 2026 KP3M */
+/* The AFSK1200 demodulation approach (PLL bit-timing recovery and decision filtering)
+ * is based on techniques from the Dire Wolf software TNC by John Langner, WB2OSZ
+ * (https://github.com/wb2osz/direwolf, GPL-2.0), reimplemented here for GD32/ARM. */
 /* AFSK1200 (Bell 202) demodulator + AX.25 HDLC deframer for the AnyTone D878UV.
  * Sampled at 9600 Hz (8 samples/bit). Non-coherent mark/space correlator -> tone
  * decision -> edge-resync bit sampler -> NRZI decode -> HDLC (flag detect, bit
  * destuffing, byte assembly) -> CRC-16/X.25 FCS check. Counts HDLC flags and valid
  * frames. Pure integer, no libc, no static init needed (state is caller-owned).
  *
- * AFSK1200 demodulation (PLL bit-timing recovery and decision filtering) is based on
- * techniques from the Dire Wolf software TNC by John Langner, WB2OSZ
- * (https://github.com/wb2osz/direwolf, GPL-2.0), reimplemented here.
- *
  * This file compiles both for the target (fixed-address state) and for a host test
  * harness (test_afsk.c), so the framing/CRC logic is verified off-target first. */
 #include "afsk.h"
+#include "aprs_parse.h"   /* aprs_parse_station() - parse each frame while fbuf is valid */
 
 /* 1200/2200 Hz correlator coefficients at 9600 Hz, one bit (8 samples), scaled x100 */
 static const signed char MC[8] = {100, 71,   0, -71,-100,-71,   0, 71};
@@ -43,6 +43,7 @@ void afsk_init(afsk_t *a)
     a->msg[0] = 0;
     a->src[0] = 0;
     a->heard[0] = 0;
+    a->stnsnap = 0;
 }
 
 void aprs_path(afsk_t *a, const unsigned char *f, int n);  /* fwd (defined below) */
@@ -74,9 +75,9 @@ static int addr_end_of(const unsigned char *f, int n)
     j = 14;
     while (j + 7 <= n) {
         j += 7;
-        if (f[j - 1] & 1) break;              /* this address had the ext/last bit */
+        if (f[j - 1] & 1) return j;           /* this address had the ext/last bit */
     }
-    return j;
+    return 0;                                 /* unterminated address chain -> malformed */
 }
 
 /* Fill a->src (sender) and a->heard (the digipeater whose has-been-repeated H-bit is
@@ -131,17 +132,26 @@ static int pos_comment_start(const unsigned char *f, int n, int info, unsigned c
 void aprs_message(const unsigned char *f, int n, char *out, int outmax)
 {
     int addr_end = addr_end_of(f, n);
-    int info, start, k, w = 0;
+    int info, start, end, k, w = 0, mice = 0;
     unsigned char t;
     if (addr_end == 0 || addr_end + 2 >= n || outmax < 2) { out[0] = 0; return; }
     info = addr_end + 2;                        /* skip control + PID */
     t = f[info];
     if (t == 0x1c || t == 0x1d || t == '`' || t == '\'') {
+        mice = 1;
         start = info + 9;                      /* Mic-E: type + 8 binary bytes */
         if (start < n) {                       /* strip a leading device-type/telemetry */
             unsigned char c0 = f[start];       /* prefix char (e.g. '`' renders as an    */
             if (c0=='>'||c0=='<'||c0=='`'||c0=='\''||c0==']'||c0=='}') start++;  /* accent) */
         }
+        while (start < n && f[start] == ' ') start++;   /* skip spaces before the altitude field */
+        /* Mic-E altitude is 3 base-91 chars followed by '}' (e.g. "8R}"); skip it so the
+         * comment begins at the human-readable text rather than the altitude field. */
+        if (start + 3 < n && f[start + 3] == '}' &&
+            f[start] >= 0x21 && f[start] <= 0x7b &&
+            f[start + 1] >= 0x21 && f[start + 1] <= 0x7b &&
+            f[start + 2] >= 0x21 && f[start + 2] <= 0x7b)
+            start += 4;
     } else if (t == ':') {                     /* message: :ADDRESSEE:text */
         int c = info + 1;
         while (c < n && f[c] != ':') c++;      /* addressee terminator */
@@ -156,7 +166,15 @@ void aprs_message(const unsigned char *f, int n, char *out, int outmax)
     }
     if (start < info) start = info;
     while (start < n && f[start] == ' ') start++;   /* trim leading spaces of the field */
-    for (k = start; k < n && w < outmax - 1; k++) {
+    /* Mic-E device-identifier suffix: a `/' packet ends with a 2-char code whose first byte is
+     * the radio class ('_' Yaesu, '|' Byonics, ':' others) e.g. "_\"" FTM-350, "_0" FT1D. It is
+     * protocol metadata, not comment text (aprs.fi strips it too). Drop it from the frame end
+     * BEFORE the bounded copy, so truncating a long comment can never mistake real text for it. */
+    end = n;
+    if (mice && end - start >= 2 &&
+        (f[end - 2] == '_' || f[end - 2] == '|' || f[end - 2] == ':'))
+        end -= 2;
+    for (k = start; k < end && w < outmax - 1; k++) {
         unsigned char c = f[k];
         if (c >= 32 && c < 127) out[w++] = (char)c;
     }
@@ -212,10 +230,12 @@ static unsigned crc_byte(unsigned fcs, unsigned char b)
 static void end_frame(afsk_t *a)
 {
     if (a->nbytes >= 17 && a->fcs == 0xF0B8) { /* min AX.25 UI frame ~ 15 addr + ctl/pid + 2 fcs */
-        a->pkt++;
         ax25_to_tnc2(a->fbuf, a->nbytes - 2, a->tnc2, (int)sizeof(a->tnc2));
         aprs_message(a->fbuf, a->nbytes - 2, a->msg, (int)sizeof(a->msg));
         aprs_path(a, a->fbuf, a->nbytes - 2);
+        if (a->stnsnap)        /* parse the full station while fbuf is still valid (ISR) */
+            aprs_parse_station(a->fbuf, a->nbytes - 2, a->stnsnap);
+        a->pkt++;              /* publish LAST: consumers never see pkt ahead of its data */
     }
 }
 

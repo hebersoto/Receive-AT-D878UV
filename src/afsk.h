@@ -3,6 +3,8 @@
 #ifndef AFSK_H
 #define AFSK_H
 
+#include "station.h"
+
 #define AFSK_MAXFRAME 340
 
 typedef struct {
@@ -27,6 +29,7 @@ typedef struct {
     char msg[100];             /* latest frame's clean human-readable message (by APRS type) */
     char src[12];              /* sender callsign */
     char heard[12];            /* digipeater we heard it via (H-bit), empty = direct */
+    station_t *stnsnap;        /* if set, end_frame parses each valid frame into *stnsnap */
 } afsk_t;
 
 void afsk_init(afsk_t *a);
